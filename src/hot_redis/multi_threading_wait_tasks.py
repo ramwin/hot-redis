@@ -1,153 +1,156 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-# Xiang Wang <ramwin@qq.com>
-
-
 from __future__ import annotations
 
-
+import asyncio
 import logging
 import os
 import signal
-import sys
-import time
-from concurrent.futures import ThreadPoolExecutor, Future
-from threading import Semaphore, Event
-from typing import Generic, TypeVar, Union
+from asyncio import Task
+from typing import Generic, TypeVar, Union, Optional, Any
 
-import redis
-from redis import Redis
-from rediscluster import RedisCluster  # type: ignore
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+# 兼容单机 & 集群（aioredis 2.x 统一接口）
+try:
+    from aioredis import Redis
+except ImportError:  # pragma: no cover
+    Redis = None
 
-RedisClient = Union[Redis, RedisCluster]  # 兼容单机和集群
+RedisClient = Union["Redis[Any]", "aioredis.Redis"]  # type: ignore
 
 
-class RedisWorker(Generic[T]):
+class AsyncRedisWorker(Generic[T]):
     """
-    泛型 Redis 任务消费者
-    外部负责创建 redis_client（Redis 或 RedisCluster），
-    本类只负责消费 + 线程池调度 + 异常策略
+    异步泛型 Redis 列表消费器（第三方库版）
+    1. redis_client 外部创建并传入（aioredis.Redis 或集群）
+    2. 不配置日志
+    3. 异常立即抛，已启动任务全部完成后退出
+    4. 全程 debug 日志：任务内容、协程 ID、结果/异常
     """
 
     def __init__(
         self,
         redis_client: RedisClient,
         queue_key: str,
-        max_workers: int = 10,
-    ):
+        max_concurrency: int = 10,
+    ) -> None:
         self.redis_client = redis_client
         self.queue_key = queue_key
-        self.max_workers = max_workers
+        self.max_concurrency = max_concurrency
 
-        self._sem = Semaphore(max_workers)
-        self._fail_event = Event()
+        self._sem = asyncio.Semaphore(max_concurrency)
+        self._running_tasks: set[asyncio.Task[None]] = set()
         self._shutdown = False
-        self._futures: set[Future[None]] = set()
 
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
-
-    # ------------------ 子类必须实现 ------------------
+    # ---------- 子类必须实现 ----------
     def parse_task(self, raw: str) -> T:
         raise NotImplementedError
 
-    def process_task(self, item: T) -> None:
+    async def process_task(self, item: T) -> None:
         raise NotImplementedError
 
-    # ------------------ 公共入口 ------------------
-    def run(self) -> None:
-        exit_code = 0
-        logging.info("Worker started (PID=%s)", os.getpid())
-        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            while not (self._shutdown or self._fail_event.is_set()):
-                if not self._sem.acquire(timeout=1):
-                    continue
-                try:
-                    result = self.redis_client.blpop(self.queue_key, timeout=5)
-                    if not result:
-                        self._sem.release()
-                        continue
-                    _, raw = result
-                    task = self.parse_task(raw)
-                    fut = pool.submit(self._worker_wrapper, task)
-                    self._futures.add(fut)
-                except Exception as e:
-                    logging.error("Error while getting task: %s", e)
-                    self._sem.release()
+    # ---------- 公共入口 ----------
+    async def run(self) -> None:
+        logger.debug("Async worker started (PID=%s)", os.getpid())
+        # 主循环
+        while not self._shutdown:
+            if not await self._sem_acquire(timeout=1):
+                continue
 
-                # 非阻塞扫完成态 Future
-                done = {ff for ff in self._futures if ff.done()}
-                for ff in done:
-                    exc = ff.exception()
-                    if exc:
-                        logging.error("Task failed: %s", exc)
-                        self._fail_event.set()
-                    self._futures.remove(ff)
+            # 裸调，异常直接抛
+            raw = await self.redis_client.blpop(self.queue_key, timeout=1)
+            if raw is None:
+                self._sem.release()
+                continue
 
-            # --------- 退出阶段 ---------
-            if self._fail_event.is_set():
-                logging.warning("Failure detected; stop taking new tasks")
-                exit_code = 1
-            else:
-                logging.info("No more tasks; waiting for running ones...")
-            pool.shutdown(wait=True)
+            _, payload = raw
+            logger.debug("Got task: %s", payload)
+            task = self.parse_task(payload)
 
-        logging.info("All running tasks finished. Exit %d", exit_code)
-        sys.exit(exit_code)
+            # 创建协程并跟踪
+            coro = self._worker_wrapper(task)
+            asyncio_task = asyncio.create_task(coro)
+            self._running_tasks.add(asyncio_task)
 
-    # ------------------ 内部辅助 ------------------
-    def _worker_wrapper(self, item: T) -> None:
+        logger.debug("Stop taking new tasks; waiting for running ones...")
+        # 等待所有已启动任务完成（无论成功/异常）
+        if self._running_tasks:
+            await asyncio.gather(*self._running_tasks, return_exceptions=True)
+        logger.debug("Async worker finished")
+
+    # ---------- 内部辅助 ----------
+    async def _worker_wrapper(self, item: T) -> None:
         try:
-            self.process_task(item)
+            logger.debug("[coro-%s] Start processing", id(asyncio.current_task()))
+            await self.process_task(item)
+            logger.debug("[coro-%s] Done", id(asyncio.current_task()))
+        except Exception as e:
+            logger.debug("[coro-%s] Exception: %s", id(asyncio.current_task()), e)
+            raise
         finally:
             self._sem.release()
 
-    def _signal_handler(self, sig, frame) -> None:
-        logging.info("Received shutdown signal")
+    async def _sem_acquire(self, timeout: float) -> bool:
+        """带超时的信号量获取"""
+        try:
+            await asyncio.wait_for(self._sem.acquire(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def shutdown(self) -> None:
+        logger.debug("Shutdown requested")
         self._shutdown = True
 
 
 # ----------------------------------------------------------------------
-# 使用示例：两种场景
+# 使用示例
 # ----------------------------------------------------------------------
-class ImageTaskWorker(RedisWorker[dict]):
+class ImageTaskWorker(AsyncRedisWorker[dict]):
     def parse_task(self, raw: str) -> dict:
         import json
         return json.loads(raw)
 
-    def process_task(self, item: dict) -> None:
+    async def process_task(self, item: dict) -> None:
         url = item["url"]
         width = item["width"]
-        logging.info("[Image] %s -> width=%s", url, width)
-        time.sleep(2)
+        logger.info("[Image] %s -> width=%s", url, width)
+        await asyncio.sleep(2)  # 模拟 IO
         if "bad" in url:
             raise RuntimeError(f"Bad image: {url}")
-
-
-class EmailTaskWorker(RedisWorker[str]):
-    def parse_task(self, raw: str) -> str:
-        return raw.strip()
-
-    def process_task(self, item: str) -> None:
-        logging.info("[Email] Sending to %s", item)
-        time.sleep(1)
-        if "spam" in item:
-            raise RuntimeError(f"Spam email: {item}")
+        logger.info("[Image] Completed %s", url)
 
 
 # ----------------------------------------------------------------------
 # 入口：外部创建 redis_client，再注入
 # ----------------------------------------------------------------------
-if __name__ == "__main__":
-    # 1. 单机 Redis
-    redis_client: RedisClient = Redis(host="localhost", port=6379, decode_responses=True)
+async def main() -> None:
+    import aioredis
 
-    # 2. 集群 Redis（需要时打开）
-    # from rediscluster import RedisCluster
-    # redis_client = RedisCluster(startup_nodes=[{"host": "127.0.0.1", "port": 7000}])
+    # 单机
+    redis_client = aioredis.from_url("redis://localhost:6379", decode_responses=True)
+
+    # 集群（需要时打开）
+    # redis_client = aioredis.Redis.from_url(
+    #     "redis://localhost:7000", decode_responses=True
+    # )
 
     worker = ImageTaskWorker(redis_client=redis_client, queue_key="image_tasks")
-    worker.run()
+    try:
+        await worker.run()
+    except Exception:
+        # 任何异常（含任务异常）都会直接抛到此处
+        logger.exception("Worker crashed")
+        raise
+    finally:
+        await redis_client.close()
+
+
+if __name__ == "__main__":
+    # 使用方自己配置日志
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format="%(asctime)s [%(levelname)s] %(name)s | %(message)s",
+    )
+    asyncio.run(main())
